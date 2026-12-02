@@ -1,0 +1,100 @@
+name: Tempolimit-Kacheln bauen
+
+on:
+  schedule:
+    - cron: '17 2 * * 0'      # jeden Sonntag 02:17 UTC
+  workflow_dispatch:          # manuell über "Run workflow"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: speedlimits
+  cancel-in-progress: false
+
+env:
+  REGION: de
+  SOURCE_URL: https://download.geofabrik.de/europe/germany-latest.osm.pbf
+  KEEP_RELEASES: 2            # neuestes + vorheriges (für Apps, die gerade laden)
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Werkzeuge installieren
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q osmium-tool
+          pip install --quiet osmium
+
+      - name: OSM-Extrakt laden und prüfen
+        run: |
+          curl -fsSL --retry 3 -o region.osm.pbf "$SOURCE_URL"
+          curl -fsSL --retry 3 -o region.md5 "$SOURCE_URL.md5"
+          expected=$(cut -d' ' -f1 region.md5)
+          actual=$(md5sum region.osm.pbf | cut -d' ' -f1)
+          echo "MD5 erwartet $expected, ist $actual"
+          test "$expected" = "$actual"
+          ts=$(osmium fileinfo -g header.option.osmosis_replication_timestamp region.osm.pbf || true)
+          echo "OSM_TS=$ts" >> "$GITHUB_ENV"
+          ls -lh region.osm.pbf
+
+      - name: Straßen herausfiltern
+        run: |
+          osmium tags-filter region.osm.pbf \
+            w/highway=motorway,motorway_link,trunk,trunk_link,primary,primary_link,secondary,secondary_link,tertiary,tertiary_link,unclassified,residential,living_street \
+            -o roads.osm.pbf
+          rm region.osm.pbf
+          ls -lh roads.osm.pbf
+
+      - name: Kacheln bauen
+        run: python3 tools/build_tiles.py roads.osm.pbf out --region "$REGION" --osm-timestamp "$OSM_TS" --source "$SOURCE_URL"
+
+      - name: Release veröffentlichen
+        run: |
+          TAG="$REGION-$(date -u +%Y%m%d-%H%M)"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          # erst als Entwurf, damit niemand ein halbes Release sieht
+          gh release create "$TAG" --draft --title "Tempolimits $REGION $(date -u +%Y-%m-%d)" --notes-file out/notes.md
+          upload() {
+            for i in 1 2 3; do gh release upload "$TAG" "$@" --clobber && return 0; echo "Upload-Fehler, neuer Versuch $i"; sleep 20; done
+            return 1
+          }
+          ( cd out/tiles && ls | xargs -n 50 sh -c 'echo "$@"' _ ) | while read -r batch; do
+            ( cd out/tiles && upload $batch ) || { gh release delete "$TAG" --cleanup-tag -y; exit 1; }
+          done
+          upload out/index.json || { gh release delete "$TAG" --cleanup-tag -y; exit 1; }
+          gh release edit "$TAG" --draft=false --latest=false
+
+      - name: Zeiger current.json aktualisieren
+        run: |
+          mkdir -p "$REGION"
+          cat > "$REGION/current.json" <<EOF
+          {
+            "format": 1,
+            "region": "$REGION",
+            "tag": "$TAG",
+            "base_url": "https://github.com/${{ github.repository }}/releases/download/$TAG/",
+            "index": "index.json",
+            "osm_timestamp": "$OSM_TS",
+            "created": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          }
+          EOF
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$REGION/current.json"
+          git commit -m "Tempolimit-Daten $REGION: $TAG (OSM $OSM_TS)"
+          git push
+
+      - name: Alte Releases aufräumen
+        run: |
+          gh release list --limit 100 --json tagName,isDraft,createdAt \
+            --jq "[.[] | select(.tagName | startswith(\"$REGION-\"))] | sort_by(.createdAt) | reverse | .[$KEEP_RELEASES:] | .[].tagName" |
+          while read -r old; do
+            echo "Lösche $old"
+            gh release delete "$old" --cleanup-tag -y
+          done
