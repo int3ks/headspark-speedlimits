@@ -1,9 +1,9 @@
 {
   "format": 1,
   "region": "de",
-  "tag": "de-20261220-0820",
-  "base_url": "https://github.com/int3ks/headspark-speedlimits/releases/download/de-20261220-0820/",
+  "tag": "de-20261227-1109",
+  "base_url": "https://github.com/int3ks/headspark-speedlimits/releases/download/de-20261227-1109/",
   "index": "index.json",
-  "osm_timestamp": "2026-12-19T21:20:56Z",
-  "created": "2026-12-20T08:22:16Z"
+  "osm_timestamp": "2026-12-26T21:21:21Z",
+  "created": "2026-12-27T11:11:34Z"
 }
